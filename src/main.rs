@@ -4,6 +4,7 @@ use std::fs;
 use std::path::Path;
 
 pub mod extractor;
+pub mod tokenizer;
 
 fn main() -> Result<(), Box<dyn Error>> {
     let root = env::args().nth(1).unwrap_or_else(|| ".".into());
