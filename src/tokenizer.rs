@@ -12,6 +12,8 @@ struct PairQueue {
     order: BTreeSet<(u64, Reverse<Pair>)>,
 }
 
+/// Basically a priority queue so we don't have to linearly check for the max
+/// freq element every vocab run
 impl PairQueue {
     fn add(&mut self, pair: Pair, delta: i64) {
         let old = self.freq.get(&pair).copied().unwrap_or(0);
@@ -51,7 +53,7 @@ pub struct Tokenizer {
 }
 
 //           token id, freq
-type Word = (Vec<u32>, u32);
+pub type Word = (Vec<u32>, u32);
 
 impl Tokenizer {
     pub fn new() -> Self {
@@ -62,7 +64,7 @@ impl Tokenizer {
     }
 
     /// idk how intense the computation will be so i'll go with
-    /// 2048 hyperparameter, i.e. 2048 - 256 = 1792 = `vocab_size`
+    /// 2048 hyperparameter, i.e. 2048 - 256 = 1792 = merges
     pub fn train(&mut self, words: &mut [Word], vocab_size: usize) {
         let mut pair_counts = HashMap::<(u32, u32), u64>::new();
 
@@ -141,4 +143,74 @@ impl Tokenizer {
 
         ids.truncate(write);
     }
+}
+
+pub fn count_words(text: &str) -> Vec<Word> {
+    let mut counts = HashMap::<&str, u32>::new();
+    for chunk in pretokenize(text) {
+        *counts.entry(chunk).or_default() += 1;
+    }
+    counts
+        .into_iter()
+        .map(|(w, c)| (w.bytes().map(u32::from).collect(), c))
+        .collect()
+}
+
+// this will makes sure that "cat" and " cat" and "\ncat" are differnet words :3
+pub fn pretokenize(mut rest: &str) -> impl Iterator<Item = &str> {
+    std::iter::from_fn(move || {
+        let mut chars = rest.chars();
+        let first = chars.next()?;
+        let second = chars.next();
+
+        let end = match (first, second) {
+            // for when exactly one space stick to whatever follows it
+            (' ', Some(c)) if !c.is_whitespace() => 1 + run_len(&rest[1..], class(c)),
+            // contractions: 's 't 're 'll
+            ('\'' | '’', Some(c)) if c.is_alphabetic() => {
+                let n = first.len_utf8();
+                n + run_len(&rest[n..], Class::Letter)
+            }
+            _ => match class(first) {
+                Class::Space => {
+                    let run = run_len(rest, Class::Space);
+                    // we'll leave the last ' '
+                    let word_next = rest[run..].starts_with(|c: char| !c.is_whitespace());
+                    if word_next && run > 1 && rest[..run].ends_with(' ') {
+                        run - 1
+                    } else {
+                        run
+                    }
+                }
+                kind => run_len(rest, kind),
+            },
+        };
+
+        let (chunk, tail) = rest.split_at(end);
+        rest = tail;
+        Some(chunk)
+    })
+}
+
+#[derive(PartialEq)]
+enum Class {
+    Newline,
+    Space,
+    Letter,
+    Digit,
+    Punct,
+}
+
+fn class(c: char) -> Class {
+    match c {
+        '\n' | '\r' => Class::Newline,
+        c if c.is_whitespace() => Class::Space,
+        c if c.is_alphabetic() => Class::Letter,
+        c if c.is_numeric() => Class::Digit,
+        _ => Class::Punct,
+    }
+}
+
+fn run_len(s: &str, kind: Class) -> usize {
+    s.find(|c| class(c) != kind).unwrap_or(s.len())
 }
