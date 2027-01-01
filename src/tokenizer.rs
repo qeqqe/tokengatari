@@ -117,12 +117,37 @@ impl Tokenizer {
         }
     }
 
+    // i believe this is O(N^2)? this can defo improve
     pub fn encode(&self, text: &str) -> Vec<u32> {
-        todo!()
-    }
+        let mut out = Vec::new();
+        let mut ids = Vec::new();
 
+        for chunk in pretokenize(text) {
+            ids.clear();
+            ids.extend(chunk.bytes().map(u32::from));
+
+            while let Some((new_id, pair)) = ids
+                .array_windows()
+                .filter_map(|&[a, b]| self.merges.get(&(a, b)).map(|&id| (id, (a, b))))
+                .min()
+            {
+                Self::merge(&mut ids, pair, new_id);
+            }
+
+            out.extend_from_slice(&ids);
+        }
+        out
+    }
     pub fn decode(&self, ids: &[u32]) -> Vec<u8> {
-        todo!()
+        let mut decoded_str = Vec::new();
+
+        ids.iter().for_each(|&id| {
+            if let Some(token) = self.vocab.get(id as usize) {
+                decoded_str.extend_from_slice(token);
+            }
+        });
+
+        decoded_str
     }
 
     // reminds me of a leetcode question
@@ -156,7 +181,7 @@ pub fn count_words(text: &str) -> Vec<Word> {
         .collect()
 }
 
-// this will makes sure that "cat" and " cat" and "\ncat" are differnet words :3
+// this will makes sure that "cat" and " cat" are differnet words :3
 pub fn pretokenize(mut rest: &str) -> impl Iterator<Item = &str> {
     std::iter::from_fn(move || {
         let mut chars = rest.chars();
