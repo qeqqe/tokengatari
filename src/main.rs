@@ -1,9 +1,36 @@
-use std::error::Error;
+use std::{collections::HashSet, error::Error, fs, io, path::Path};
 
 use crate::tokenizer::Tokenizer;
 
 pub mod extractor;
 pub mod tokenizer;
+
+const VOCAB_SIZE: usize = 2048;
+
+pub fn write_ids(path: impl AsRef<Path>, ids: &[u32]) -> io::Result<()> {
+    let mut out = Vec::with_capacity(ids.len() * 2);
+    for &id in ids {
+        let id = u16::try_from(id)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "token id exceeds u16"))?;
+        out.extend_from_slice(&id.to_le_bytes());
+    }
+    fs::write(path, out)
+}
+
+pub fn read_ids(path: impl AsRef<Path>) -> io::Result<Vec<u32>> {
+    let data = fs::read(path)?;
+    let (ids, tail) = data.as_chunks::<2>();
+    if !tail.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "odd file length",
+        ));
+    }
+    Ok(ids
+        .iter()
+        .map(|&b| u32::from(u16::from_le_bytes(b)))
+        .collect())
+}
 
 fn main() -> Result<(), Box<dyn Error>> {
     // --------------- first stage, extract all the subs text -----------------
@@ -51,13 +78,48 @@ fn main() -> Result<(), Box<dyn Error>> {
 
     // --------------- Stage 2, train the tokenizer on the text ---------------
 
-    let text = std::fs::read_to_string("train.txt")?;
-    let mut words = tokenizer::count_words(&text);
-    let mut t = Tokenizer::new();
-    const HYPERPARAMETER: usize = 2048;
-    t.train(&mut words, HYPERPARAMETER);
+    let train = std::fs::read_to_string("train.txt")?;
+    // let val = std::fs::read_to_string("val.txt")?;
 
-    println!("successfully trained the tokenizer!!");
-    debug_assert_eq!(t.vocab.len(), HYPERPARAMETER);
+    let mut words = tokenizer::count_words(&train);
+    let mut t = Tokenizer::new();
+    t.train(&mut words, VOCAB_SIZE);
+
+    t.save("tokenizer.bin")?;
+
+    let loaded = Tokenizer::load("tokenizer.bin")?;
+    if loaded.vocab != t.vocab || loaded.merges != t.merges {
+        return Err("this tokenizer is not the same trained one".into());
+    }
+    let t = loaded;
+
+    println!("encode(\"\\n\\n\") = {:?}", t.encode("\n\n"));
+
+    let unique: HashSet<&[u8]> = t.vocab.iter().map(Vec::as_slice).collect();
+    println!("dupes tokens: {}", t.vocab.len() - unique.len());
+
+    println!(
+        "merged tokens that arent valid UTF-8 alone: {}",
+        t.vocab
+            .iter()
+            .filter(|v| std::str::from_utf8(v).is_err())
+            .count()
+    );
+
+    println!(
+        "first 30 merges: {:?}",
+        t.vocab[256..256 + 30]
+            .iter()
+            .map(|v| String::from_utf8_lossy(v).into_owned())
+            .collect::<Vec<_>>()
+    );
+    println!(
+        "last 30 merges: {:?}",
+        t.vocab[t.vocab.len() - 30..]
+            .iter()
+            .map(|v| String::from_utf8_lossy(v).into_owned())
+            .collect::<Vec<_>>()
+    );
+
     Ok(())
 }

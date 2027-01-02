@@ -4,6 +4,10 @@
 
 use std::cmp::Reverse;
 use std::collections::{BTreeSet, HashMap};
+use std::path::Path;
+use std::{fs, io};
+
+const MAGIC: &[u8; 4] = b"BPE1";
 
 type Pair = (u32, u32);
 
@@ -117,7 +121,8 @@ impl Tokenizer {
         }
     }
 
-    // i believe this is O(N^2)? this can defo improve
+    // TODO: improve the time complexity.
+    // i believe this is O(N^2)? this can defo be optimized
     pub fn encode(&self, text: &str) -> Vec<u32> {
         let mut out = Vec::new();
         let mut ids = Vec::new();
@@ -148,6 +153,57 @@ impl Tokenizer {
         });
 
         decoded_str
+    }
+
+    pub fn from_merges(merges: impl IntoIterator<Item = Pair>) -> Option<Self> {
+        let mut t = Self::new();
+        for pair @ (a, b) in merges {
+            if t.merges.contains_key(&pair) {
+                return None;
+            }
+            let left = t.vocab.get(a as usize)?;
+            let right = t.vocab.get(b as usize)?;
+            let bytes = [left.as_slice(), right.as_slice()].concat();
+            let id = t.vocab.len() as u32;
+            t.merges.insert(pair, id);
+            t.vocab.push(bytes);
+        }
+        Some(t)
+    }
+
+    pub fn save(&self, path: impl AsRef<Path>) -> io::Result<()> {
+        let mut ordered: Vec<(u32, Pair)> = self.merges.iter().map(|(&p, &id)| (id, p)).collect();
+        ordered.sort_unstable();
+
+        let mut out = MAGIC.to_vec();
+        out.extend_from_slice(&(ordered.len() as u32).to_le_bytes());
+        for (_, (a, b)) in ordered {
+            let a = u16::try_from(a).map_err(|_| bad_file("token id too big for u16"))?;
+            let b = u16::try_from(b).map_err(|_| bad_file("token id too big for u16"))?;
+            out.extend_from_slice(&a.to_le_bytes());
+            out.extend_from_slice(&b.to_le_bytes());
+        }
+        fs::write(path, out)
+    }
+
+    pub fn load(path: impl AsRef<Path>) -> io::Result<Self> {
+        let data = fs::read(path)?;
+        let (count, body) = data
+            .strip_prefix(MAGIC)
+            .and_then(|rest| rest.split_first_chunk::<4>())
+            .ok_or_else(|| bad_file("bad tokenizer header"))?;
+
+        let (records, tail) = body.as_chunks::<4>();
+        if !tail.is_empty() || records.len() != u32::from_le_bytes(*count) as usize {
+            return Err(bad_file("merge count mismatch"));
+        }
+
+        let merges = records.iter().map(|&[a0, a1, b0, b1]| {
+            let a = u16::from_le_bytes([a0, a1]);
+            let b = u16::from_le_bytes([b0, b1]);
+            (u32::from(a), u32::from(b))
+        });
+        Self::from_merges(merges).ok_or_else(|| bad_file("corrupt merges"))
     }
 
     // reminds me of a leetcode question
@@ -238,4 +294,91 @@ fn class(c: char) -> Class {
 
 fn run_len(s: &str, kind: Class) -> usize {
     s.find(|c| class(c) != kind).unwrap_or(s.len())
+}
+
+fn bad_file(msg: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, msg)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const DIALOGUE: &str = "Arararagi, did you seriously forget your umbrella again?\n\
+    I didn't forget it. I just left it at the cram school on purpose.\n\
+    That sounds like the exact same thing, honestly. You're hopeless.\n\n\
+    Oshino charged a hundred thousand yen for that oddity, didn't he?\n\
+    More like five million for the vampire stuff. Don't remind me.....  \
+    My wallet is still recovering.\r\n\tHanekawa said she'd probaly lend you her notes, \
+    if you ask nicely. Oh, and don’t touch my stapler.\n\
+    100000 yen, 5000000 yen, and one crab. I'm definately going home early today.";
+
+    fn train(text: &str, vocab_size: usize) -> Tokenizer {
+        let mut t = Tokenizer::new();
+        t.train(&mut count_words(text), vocab_size);
+        t
+    }
+
+    #[test]
+    fn round_trip() {
+        assert_eq!(pretokenize(DIALOGUE).collect::<String>(), DIALOGUE);
+
+        let empty = train("", 300);
+        assert_eq!(empty.vocab.len(), 256);
+        assert!(empty.encode("").is_empty());
+        assert!(empty.decode(&[]).is_empty());
+
+        let t = train(DIALOGUE, 320);
+        assert_eq!(t.decode(&t.encode(DIALOGUE)), DIALOGUE.as_bytes());
+    }
+
+    #[test]
+    fn merges_basic() {
+        let odd = train("aaa", 257);
+        assert_eq!(odd.merges[&(97, 97)], 256);
+        assert_eq!(odd.encode("aaa"), [256, 97]);
+
+        assert_eq!(train("aaaa", 257).encode("aaaa"), [256, 256]);
+        assert_eq!(train("aaaa", 258).encode("aaaa"), [257]);
+        assert_eq!(train("aaaa", 2048).vocab.len(), 258);
+
+        let [a, b, c, d] = [97, 98, 99, 100];
+        let t = Tokenizer::from_merges([(b, c), (a, b), (256, d)]).unwrap();
+        assert_eq!(t.encode("abcd"), [a, 258]);
+    }
+
+    #[test]
+    fn encode_matches_train() {
+        let mut words = count_words(DIALOGUE);
+        let mut t = Tokenizer::new();
+        t.train(&mut words, 320);
+        for (tokens, _) in &words {
+            let chunk = String::from_utf8(t.decode(tokens)).unwrap();
+            assert_eq!(&t.encode(&chunk), tokens, "{chunk:?}");
+        }
+    }
+
+    #[test]
+    fn save_and_load() {
+        let path = std::env::temp_dir().join(format!("tokengatari-{}.bin", std::process::id()));
+        let t = train(DIALOGUE, 320);
+        t.save(&path).unwrap();
+
+        let loaded = Tokenizer::load(&path).unwrap();
+        assert_eq!(loaded.merges, t.merges);
+        assert_eq!(loaded.vocab, t.vocab);
+
+        let raw = fs::read(&path).unwrap();
+        let bad_cases = [
+            b"nope".as_slice(),
+            &raw[..raw.len() - 4],
+            &raw[..raw.len() - 1],
+            &[&MAGIC[..], &[1, 0, 0, 0, 0, 1, 97, 0]].concat(),
+        ];
+        for bad in bad_cases {
+            fs::write(&path, bad).unwrap();
+            assert!(Tokenizer::load(&path).is_err());
+        }
+        fs::remove_file(path).unwrap();
+    }
 }
